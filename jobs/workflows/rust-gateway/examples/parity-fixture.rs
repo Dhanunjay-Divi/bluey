@@ -9,6 +9,7 @@ use std::{
     convert::Infallible,
     future::Future,
     io::{self, BufRead, Read, Write},
+    num::NonZeroU16,
     pin::Pin,
     sync::Arc,
 };
@@ -17,7 +18,9 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     http::{HeaderName, HeaderValue, Request, StatusCode},
 };
-use bluey_jobs_gateway_policy::http::{Commands, Execute, ExecutorUnavailable, Gateway, Reply};
+use bluey_jobs_gateway_policy::http::{
+    Commands, Execute, ExecutorUnavailable, Gateway, Reply, RouteCapacity,
+};
 use futures_util::stream;
 use serde_json::{json, Value};
 
@@ -136,7 +139,12 @@ fn synthetic_gateway(mode: Mode) -> io::Result<Gateway> {
         Mode::CommandsOnly => (Some(commands()), None),
         Mode::None => (None, None),
     };
-    Gateway::new(FIXTURE_TOKEN, commands, cleanup).map_err(|_| {
+    let capacity = RouteCapacity {
+        execute: NonZeroU16::MIN,
+        reconcile: NonZeroU16::MIN,
+        cleanup: NonZeroU16::MIN,
+    };
+    Gateway::new(FIXTURE_TOKEN, commands, cleanup, capacity).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "fixture gateway token rejected",

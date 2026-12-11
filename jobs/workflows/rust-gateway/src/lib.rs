@@ -40,6 +40,12 @@ impl Route {
         }
     }
 
+    /// A shed request never reaches an executor. The wire response remains
+    /// conservative: this does not resolve any earlier attempt for this command.
+    pub(crate) const fn capacity_unavailable(self) -> Rejection {
+        self.executor_failure(self.protocol())
+    }
+
     const fn protocol(self) -> Protocol {
         match self {
             Self::Execute | Self::Reconcile => Protocol::V2,

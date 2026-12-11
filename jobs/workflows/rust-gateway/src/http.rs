@@ -1,7 +1,7 @@
 //! HTTP application boundary. The trusted transport must provide an exact raw
 //! request target; a parsed URI may have discarded part of the input.
 
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{borrow::Cow, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
@@ -9,6 +9,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 use crate::{
     classify, ecmascript_whitespace, Decision, GatewayState, Outcome, Protocol, Reason, Rejection,
@@ -40,10 +41,21 @@ pub struct Commands {
 #[derive(Debug, Eq, PartialEq)]
 pub struct InvalidToken;
 
+/// Per-instance request slots for the existing wire routes. The caller chooses
+/// these alongside upstream connection limits and downstream resource budgets.
+pub struct RouteCapacity {
+    pub execute: NonZeroU16,
+    pub reconcile: NonZeroU16,
+    pub cleanup: NonZeroU16,
+}
+
 pub struct Gateway {
     token: Box<[u8]>,
     commands: Option<Commands>,
     cleanup: Option<Execute>,
+    execute_slots: Semaphore,
+    reconcile_slots: Semaphore,
+    cleanup_slots: Semaphore,
 }
 
 impl Gateway {
@@ -51,6 +63,7 @@ impl Gateway {
         token: &str,
         commands: Option<Commands>,
         cleanup: Option<Execute>,
+        capacity: RouteCapacity,
     ) -> Result<Self, InvalidToken> {
         let token = token.trim_matches(ecmascript_whitespace);
         let prefix = token.trim_end_matches('=');
@@ -66,6 +79,9 @@ impl Gateway {
             token: token.as_bytes().into(),
             commands,
             cleanup,
+            execute_slots: Semaphore::new(usize::from(capacity.execute.get())),
+            reconcile_slots: Semaphore::new(usize::from(capacity.reconcile.get())),
+            cleanup_slots: Semaphore::new(usize::from(capacity.cleanup.get())),
         })
     }
 
@@ -103,6 +119,17 @@ impl Gateway {
             }
             Decision::Reject(error) => return reject(error),
             Decision::ReadBody(route) => route,
+        };
+
+        let slots = match route {
+            Route::Execute => &self.execute_slots,
+            Route::Reconcile => &self.reconcile_slots,
+            Route::Cleanup => &self.cleanup_slots,
+        };
+        // Do not grow a queue of unconsumed bodies. Keep the permit alive until
+        // the body and the executor finish (or the request future is dropped).
+        let Ok(_permit) = slots.try_acquire() else {
+            return reject(route.capacity_unavailable());
         };
 
         let Ok(Ok(bytes)) = tokio::time::timeout(
@@ -196,11 +223,25 @@ fn json_response(status: StatusCode, value: Value) -> Response<Body> {
 mod tests {
     use super::*;
     use axum::body::Bytes;
-    use std::convert::Infallible;
+    use std::{
+        convert::Infallible,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll, Waker},
+    };
 
     const TOKEN: &str = "workflow-gateway-fixture-token-2026";
     const AUTH: &str = "Bearer workflow-gateway-fixture-token-2026";
     const COMMAND: &str = "/workflow-commands";
+    const RECONCILE: &str = "/workflow-command-reconciliations";
+    const CLEANUP: &str = "/workflow-cleanup";
+
+    fn capacity() -> RouteCapacity {
+        RouteCapacity {
+            execute: NonZeroU16::MIN,
+            reconcile: NonZeroU16::MIN,
+            cleanup: NonZeroU16::MIN,
+        }
+    }
 
     fn gateway() -> Gateway {
         let execute: Execute =
@@ -212,6 +253,7 @@ mod tests {
                 reconcile: execute,
             }),
             None,
+            capacity(),
         )
         .expect("synthetic token is valid")
     }
@@ -233,12 +275,12 @@ mod tests {
             format!("{TOKEN}=x"),
         ] {
             assert!(matches!(
-                Gateway::new(&token, None, None),
+                Gateway::new(&token, None, None, capacity()),
                 Err(InvalidToken)
             ));
         }
         for token in [format!("\u{feff}{TOKEN}==\t"), "x".repeat(8192)] {
-            assert!(Gateway::new(&token, None, None).is_ok());
+            assert!(Gateway::new(&token, None, None, capacity()).is_ok());
         }
     }
 
@@ -286,5 +328,187 @@ mod tests {
             .handle("/workflow-commands#invalid", post(Body::from("{}")), true)
             .await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn active_gateway(execute: Execute, reconcile: Execute, cleanup: Execute) -> Gateway {
+        Gateway::new(
+            TOKEN,
+            Some(Commands { execute, reconcile }),
+            Some(cleanup),
+            capacity(),
+        )
+        .expect("synthetic token is valid")
+    }
+
+    fn accepted() -> Execute {
+        Arc::new(|_| Box::pin(async { Ok(accepted_reply()) }))
+    }
+
+    fn accepted_reply() -> Reply {
+        Reply {
+            status: StatusCode::ACCEPTED,
+            body: json!({}),
+        }
+    }
+
+    fn assert_unavailable(response: &Response<Body>) {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    fn assert_pending(future: Pin<&mut impl Future>) {
+        assert!(future
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+
+    #[tokio::test]
+    async fn full_command_lane_does_not_poll_another_body_or_block_recovery_routes() {
+        let gateway = active_gateway(accepted(), accepted(), accepted());
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, Infallible>>());
+        let mut stalled = Box::pin(gateway.handle(COMMAND, post(pending), true));
+        assert_pending(stalled.as_mut());
+
+        let never_read =
+            futures_util::stream::poll_fn(|_| -> Poll<Option<Result<Bytes, Infallible>>> {
+                panic!("full lane must refuse without reading the body");
+            });
+        let response = gateway
+            .handle(COMMAND, post(Body::from_stream(never_read)), true)
+            .await;
+        assert_unavailable(&response);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("small response");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("gateway JSON"),
+            json!({"schemaVersion": 2, "outcome": "delivery_unknown", "reason": "temporal_unavailable"})
+        );
+
+        let mut unauthorized = post(Body::empty());
+        unauthorized.headers_mut().remove(header::AUTHORIZATION);
+        assert_eq!(
+            gateway.handle(COMMAND, unauthorized, true).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let health = Request::get("/healthz")
+            .body(Body::empty())
+            .expect("health request");
+        assert_eq!(
+            gateway.handle("/healthz", health, true).await.status(),
+            StatusCode::OK
+        );
+        for target in [RECONCILE, CLEANUP] {
+            assert_eq!(
+                gateway
+                    .handle(target, post(Body::from("{}")), true)
+                    .await
+                    .status(),
+                StatusCode::ACCEPTED
+            );
+        }
+        drop(stalled);
+        assert_eq!(
+            gateway
+                .handle(COMMAND, post(Body::from("{}")), true)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_v3_lookup_uses_legacy_command_lane_until_the_route_is_split() {
+        let execute: Execute = Arc::new(|_| panic!("a shed managed lookup must not dispatch"));
+        let gateway = active_gateway(execute, accepted(), accepted());
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, Infallible>>());
+        let mut stalled = Box::pin(gateway.handle(COMMAND, post(pending), true));
+        assert_pending(stalled.as_mut());
+
+        let lookup = Body::from(r#"{"schemaVersion":3,"reconcileOnly":true}"#);
+        let response = gateway.handle(COMMAND, post(lookup), true).await;
+        assert_unavailable(&response);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("small response");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("gateway JSON"),
+            json!({"schemaVersion": 2, "outcome": "delivery_unknown", "reason": "temporal_unavailable"})
+        );
+        assert_eq!(
+            gateway
+                .handle(RECONCILE, post(Body::from("{}")), true)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_its_slot_through_executor_and_releases_on_cancellation() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let cleanup: Execute = Arc::new(move |_| {
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Ok(accepted_reply()) })
+            }
+        });
+        let gateway = active_gateway(accepted(), accepted(), cleanup);
+        let mut stalled = Box::pin(gateway.handle(CLEANUP, post(Body::from("{}")), true));
+        assert_pending(stalled.as_mut());
+        let response = gateway.handle(CLEANUP, post(Body::from("{}")), true).await;
+        assert_unavailable(&response);
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("small response");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("gateway JSON"),
+            json!({"schemaVersion": 3, "outcome": "rejected", "reason": "temporal_unavailable"})
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            gateway
+                .handle(RECONCILE, post(Body::from("{}")), true)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        drop(stalled);
+        assert_eq!(
+            gateway
+                .handle(CLEANUP, post(Body::from("{}")), true)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_timeout_and_executor_failure_do_not_leak_reconcile_capacity() {
+        let failed: Execute = Arc::new(|_| Box::pin(async { Err(ExecutorUnavailable) }));
+        let gateway = active_gateway(accepted(), failed, accepted());
+        let pending =
+            Body::from_stream(futures_util::stream::pending::<Result<Bytes, Infallible>>());
+        let mut stalled = Box::pin(gateway.handle(RECONCILE, post(pending), true));
+        assert_pending(stalled.as_mut());
+        tokio::time::advance(BODY_DEADLINE).await;
+        assert_eq!(stalled.await.status(), StatusCode::BAD_REQUEST);
+        for _ in 0..2 {
+            let response = gateway
+                .handle(RECONCILE, post(Body::from(r#"{"schemaVersion":3}"#)), true)
+                .await;
+            assert_unavailable(&response);
+            let body = to_bytes(response.into_body(), 1024)
+                .await
+                .expect("small response");
+            let body: Value = serde_json::from_slice(&body).expect("gateway JSON");
+            // V3 only appears here after the body reached the failure executor.
+            assert_eq!(body["schemaVersion"], 3);
+        }
     }
 }

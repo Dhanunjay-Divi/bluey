@@ -5,6 +5,10 @@ under `docs/release/`.
 
 ## [Unreleased]
 
+- Bound execution, reconciliation, and cleanup separately in the unmounted
+  Rust Jobs gateway adapter. Saturated routes refuse before reading the
+  request body. No live gateway or release routing changes.
+
 - Jobs runner image: support bounded layer-local PAX path/link metadata while
   retaining security-attribute rejection, and remove the unused capability-bearing
   PTP helper and two exact inactive escaped-name systemd units before measurement
