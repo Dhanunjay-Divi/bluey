@@ -41,12 +41,12 @@ fixture. Run the unchanged Node adapter comparison against both the published
 baseline and the current Jobs handler. No Temporal, socket, or real effect
 path should be used by these checks.
 
-- Mac ARM64: launcher self-test passed. Before the final review-added test,
-  15 Rust tests passed, strict all-target Clippy and the fixture build passed,
-  and the unchanged comparator passed 23 published-baseline and 26 current
-  Node cases. The first compilation attempt failed only because the new tests
-  referenced a disabled optional poll macro; the standard-library replacement
-  required no dependency changes. The final Rust files passed formatting.
+- Mac ARM64: launcher self-test passed. Exact code commit `7846c4cc` passed
+  formatting, 16 Rust tests, strict all-target Clippy, the fixture build, and
+  23 published-baseline / 26 current Node parity cases in offline run `87245`.
+  The first compilation attempt failed only because the new tests used a
+  disabled optional poll macro; the standard-library replacement required no
+  dependency changes.
 - Dell Linux x86-64/WSL2: exact final Rust source projection
   `f99b1d614ef4970a14278f46e843a2324f3802a228651375c5ac1181665f2a00`,
   local run `3301`, passed all 16 tests, including the managed-v3 case, with
@@ -55,8 +55,8 @@ path should be used by these checks.
   network, and the canonical temporary test launcher. Unit, staged files and
   isolated target were observed closed. A prior combined Dell attempt refused
   its tool preflight before staging; it did not execute a test.
-- Strict Clippy and Node comparisons were not rerun after the final test-only
-  addition. No hosted workflow, production build, or deployment ran.
+- Staged privacy scan passed with 3,041 tracked paths and 2,757 text files.
+  No hosted workflow, production build, or deployment ran.
 
 ## Next gates
 

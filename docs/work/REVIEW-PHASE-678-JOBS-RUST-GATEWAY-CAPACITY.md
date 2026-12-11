@@ -18,8 +18,10 @@
   checks that the managed request is shed without executing, while the separate
   reconciliation route still succeeds.
 
-No remaining source blocker for the unmounted adapter. This does not approve a
-listener, Temporal registration, production traffic, or Node retirement. See
+**Verdict: Accept the unmounted adapter for the feature branch.** The exact
+code passed 16 tests on both Mac ARM64 and Dell Linux x86-64, strict Mac
+Clippy, and 49 synthetic Node comparisons. This does not approve a listener,
+Temporal registration, production traffic, or Node retirement. See
 the [implementation verification](IMPL-PHASE-678-JOBS-RUST-GATEWAY-CAPACITY.md#verification)
 for execution status, and the [rollout plan](PLAN-JOBS-RUST-SCALE-ROLLOUT.md) for
 the remaining capacity and compatibility gates.
