@@ -13,6 +13,8 @@ comparison with the current TypeScript handler. No existing service,
 feature flag, release image, workflow, or release candidate uses it.
 
 Track the migration in [Bluey Jobs Asana](https://app.asana.com/1/1205769749443087/project/1219992838857989/task/1221432782908900).
+See the [scale and rollout plan](PLAN-JOBS-RUST-SCALE-ROLLOUT.md) for sizing,
+segmented load gates, staged promotion, and Node retirement criteria.
 
 ## Service sequence and acceptance gates
 
